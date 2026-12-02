@@ -276,7 +276,7 @@ impl<C> CommonSession<C> {
 
 impl ChannelParams {
     /// Debit the local receive window if the whole packet fits.
-    pub(crate) fn consume_receive_window(&mut self, bytes: usize) -> bool {
+    pub(crate) fn debit_receive_window(&mut self, bytes: usize) -> bool {
         if bytes > self.sender_window_size as usize {
             return false;
         }
@@ -284,7 +284,7 @@ impl ChannelParams {
         true
     }
 
-    pub(crate) fn auto_adjust_receive_window(
+    pub(crate) fn refill_receive_window(
         &mut self,
         write: &mut Vec<u8>,
         bytes: usize,
@@ -294,15 +294,15 @@ impl ChannelParams {
             "adjust_window_size, channel = {}, size = {}",
             self.sender_channel, target
         );
-        self.consume_receive_window(bytes);
+        self.debit_receive_window(bytes);
         if self.sender_window_size < target / 2 {
-            self.adjust_receive_window(write, target - self.sender_window_size)?;
+            self.send_window_adjust(write, target - self.sender_window_size)?;
             return Ok(true);
         }
         Ok(false)
     }
 
-    pub(crate) fn adjust_receive_window(
+    pub(crate) fn send_window_adjust(
         &mut self,
         write: &mut Vec<u8>,
         bytes: u32,
@@ -376,7 +376,7 @@ impl Encrypted {
         let Some(channel) = self.channels.get_mut(&channel) else {
             return Ok(false);
         };
-        channel.auto_adjust_receive_window(&mut self.write, data.len(), target)
+        channel.refill_receive_window(&mut self.write, data.len(), target)
     }
 
     fn flush_channel(

@@ -830,7 +830,8 @@ mod tests {
             Err(Error::IO(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
 
         let enc = session.common.encrypted.as_mut().unwrap();
-        enc.channels.get_mut(&id).unwrap().receive_window_mode = ReceiveWindowMode::Manual;
+        enc.channels.get_mut(&id).unwrap().receive_window_mode =
+            ReceiveWindowMode::Manual { peer_eof: false };
         session.adjust_receive_window(id, 0).unwrap();
         assert!(matches!(session.adjust_receive_window(id, 2),
             Err(Error::IO(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
@@ -846,33 +847,118 @@ mod tests {
         assert_eq!(session.common.encrypted.as_ref().unwrap().write, expected);
     }
 
-    #[tokio::test]
-    async fn over_window_data_disconnects_before_delivery() {
+    fn manual_window_session(
+        window: u32,
+    ) -> (Session, ChannelId, tokio::sync::mpsc::Receiver<ChannelMsg>) {
         let mut session = test_authenticated_session();
-        let id = insert_unconfirmed_server_open(&mut session);
         let enc = session.common.encrypted.as_mut().unwrap();
+        let id = enc.new_channel(window, 32768);
         let channel = enc.channels.get_mut(&id).unwrap();
         channel.confirmed = true;
-        channel.receive_window_mode = ReceiveWindowMode::Manual;
-        channel.sender_window_size = 1;
-        let (sender, mut events) = tokio::sync::mpsc::channel(1);
+        channel.receive_window_mode = ReceiveWindowMode::Manual { peer_eof: false };
+        let (sender, events) = tokio::sync::mpsc::channel(4);
         session
             .channels
             .insert(id, crate::channels::ChannelRef::new(sender));
+        (session, id, events)
+    }
 
+    fn data_packet(id: ChannelId, data: &[u8]) -> Vec<u8> {
         let mut packet = vec![msg::CHANNEL_DATA];
         id.encode(&mut packet).unwrap();
-        encode_string(&mut packet, b"ab");
-        let mut handler = ChannelCallbackProbe::default();
-        session.process_packet(&mut handler, &packet).await.unwrap();
+        encode_string(&mut packet, data);
+        packet
+    }
+
+    fn assert_protocol_disconnect(session: &Session) {
         assert!(session.common.disconnected);
-        assert!(!handler.data_called);
-        assert!(events.try_recv().is_err());
         let enc = session.common.encrypted.as_ref().unwrap();
         assert_eq!(
             enc.write.get(4..9),
             Some(&[msg::DISCONNECT, 0, 0, 0, Disconnect::ProtocolError as u8][..])
         );
+    }
+
+    #[tokio::test]
+    async fn over_window_data_disconnects_before_delivery() {
+        let (mut session, id, mut events) = manual_window_session(1);
+        let mut handler = ChannelCallbackProbe::default();
+        session
+            .process_packet(&mut handler, &data_packet(id, b"ab"))
+            .await
+            .unwrap();
+        assert_protocol_disconnect(&session);
+        assert!(!handler.data_called);
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn data_after_peer_eof_disconnects_before_delivery() {
+        let (mut session, id, mut events) = manual_window_session(8);
+        let mut handler = ChannelCallbackProbe::default();
+        let mut eof = vec![msg::CHANNEL_EOF];
+        id.encode(&mut eof).unwrap();
+        session.process_packet(&mut handler, &eof).await.unwrap();
+        assert!(matches!(events.try_recv(), Ok(ChannelMsg::Eof)));
+
+        // The data fits the receive window. Only the earlier EOF makes it invalid.
+        session
+            .process_packet(&mut handler, &data_packet(id, b"ab"))
+            .await
+            .unwrap();
+        assert_protocol_disconnect(&session);
+        assert!(!handler.data_called);
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn rekey_replay_stops_at_receive_window_disconnect() {
+        let (mut session, id, mut events) = manual_window_session(1);
+        let mut handler = ChannelCallbackProbe::default();
+        let key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        Arc::get_mut(&mut session.common.config)
+            .unwrap()
+            .keys
+            .push(key);
+        session.begin_rekey().unwrap();
+
+        // Seed the replay queue. The second packet would fit the original window
+        // and reach the handler if replay continued after the disconnect.
+        session.pending_reads = vec![data_packet(id, b"ab"), data_packet(id, b"x")];
+        let mut kexinit = IncomingSshPacket {
+            buffer: crate::tests::raw_no_crypto::kexinit_payload("none"),
+            seqn: Wrapping(1),
+        };
+        super::super::reply(&mut session, &mut handler, &mut kexinit)
+            .await
+            .unwrap();
+
+        assert_eq!(session.kex, SessionKexState::Idle);
+        assert!(session.pending_reads.is_empty());
+        assert!(session.common.disconnected);
+        assert!(!handler.data_called);
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn channel_data_without_encrypted_state_is_ignored() {
+        let (mut session, id, _) = manual_window_session(1);
+        session.common.encrypted = None;
+        let mut handler = ChannelCallbackProbe::default();
+        for kind in [msg::CHANNEL_DATA, msg::CHANNEL_EXTENDED_DATA] {
+            let mut body = Vec::new();
+            id.encode(&mut body).unwrap();
+            if kind == msg::CHANNEL_EXTENDED_DATA {
+                1u32.encode(&mut body).unwrap();
+            }
+            encode_string(&mut body, b"x");
+            session
+                .server_read_authenticated(&mut handler, kind, &mut &body[..])
+                .await
+                .unwrap();
+        }
+        assert!(!session.common.disconnected);
+        assert!(!handler.data_called);
     }
 
     fn test_authenticated_session() -> Session {
@@ -1622,8 +1708,8 @@ impl Session {
                 else {
                     return Ok(());
                 };
-                if channel.receive_window_mode == ReceiveWindowMode::Manual {
-                    channel.receive_window_mode = ReceiveWindowMode::ManualEof;
+                if let ReceiveWindowMode::Manual { peer_eof } = &mut channel.receive_window_mode {
+                    *peer_eof = true;
                 }
                 if let Some(chan) = self.channels.get(&channel_num) {
                     chan.send(ChannelMsg::Eof).await.unwrap_or(())
@@ -1633,7 +1719,9 @@ impl Session {
             }
             msg::CHANNEL_EXTENDED_DATA | msg::CHANNEL_DATA => {
                 let channel_num = map_err!(ChannelId::decode(r))?;
-                let enc = self.common.encrypted.as_mut().ok_or(Error::Inconsistent)?;
+                let Some(enc) = self.common.encrypted.as_mut() else {
+                    return Ok(());
+                };
                 let Some(channel) = enc
                     .channels
                     .get_mut(&channel_num)
@@ -1652,26 +1740,26 @@ impl Session {
                 map_err!(ensure_end(r))?;
 
                 #[allow(clippy::collapsible_if)]
-                if channel.receive_window_mode == ReceiveWindowMode::Automatic {
-                    if channel.auto_adjust_receive_window(
-                        &mut enc.write,
-                        data.len(),
-                        self.target_window_size,
-                    )? {
-                        let window = handler.adjust_window(channel_num, self.target_window_size);
-                        if window > 0 {
-                            self.target_window_size = window
-                        }
+                if let ReceiveWindowMode::Manual { peer_eof } = channel.receive_window_mode {
+                    if peer_eof || !channel.debit_receive_window(data.len()) {
+                        let reason = if peer_eof {
+                            "channel data after peer EOF"
+                        } else {
+                            "channel data exceeds receive window"
+                        };
+                        debug!("disconnecting: {reason} on channel {channel_num}");
+                        self.disconnect(Disconnect::ProtocolError, reason, "")?;
+                        return Ok(());
                     }
-                } else if channel.receive_window_mode == ReceiveWindowMode::ManualEof
-                    || !channel.consume_receive_window(data.len())
-                {
-                    self.disconnect(
-                        Disconnect::ProtocolError,
-                        "channel data exceeds receive credit or follows EOF",
-                        "",
-                    )?;
-                    return Ok(());
+                } else if channel.refill_receive_window(
+                    &mut enc.write,
+                    data.len(),
+                    self.target_window_size,
+                )? {
+                    let window = handler.adjust_window(channel_num, self.target_window_size);
+                    if window > 0 {
+                        self.target_window_size = window
+                    }
                 }
                 self.flush()?;
                 if let Some(ext) = ext {

@@ -495,13 +495,14 @@ impl Display for ChannelId {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum ReceiveWindowMode {
     #[default]
     Automatic,
-    Manual,
-    ManualEof,
+    Manual {
+        peer_eof: bool,
+    },
 }
 
 /// The parameters of a channel.

@@ -109,15 +109,18 @@ pub type ChannelOpenHandle = crate::ChannelOpenHandleInner<Msg>;
 
 impl ChannelOpenHandle {
     /// Accept this channel with an application-managed receive window. Ordinary and
-    /// extended data share the initial byte credit (which may be zero). The window
-    /// counts payload bytes. Applications buffering many small packets can coalesce
-    /// adjacent chunks to bound the storage used by individual messages. Grant more
-    /// with [`Session::adjust_receive_window`] or [`Handle::adjust_receive_window`].
+    /// extended data share the initial receive window, which may be zero. It counts
+    /// payload bytes. Applications buffering many small packets can coalesce
+    /// adjacent chunks to bound the storage used by individual messages. Increase
+    /// the receive window with [`Session::adjust_receive_window`] or
+    /// [`Handle::adjust_receive_window`]. Data exceeding the receive window or
+    /// arriving after peer EOF disconnects the session with [`Disconnect::ProtocolError`].
     pub async fn accept_with_manual_window(mut self, initial_bytes: u32) {
         if let Some(pending) = &mut self.inner {
             pending.window_size = initial_bytes;
             pending.channel_params.sender_window_size = initial_bytes;
-            pending.channel_params.receive_window_mode = ReceiveWindowMode::Manual;
+            pending.channel_params.receive_window_mode =
+                ReceiveWindowMode::Manual { peer_eof: false };
         }
         self.accept().await;
     }
@@ -141,13 +144,16 @@ pub struct Handle {
 }
 
 impl Handle {
-    /// Grant additional receive credit from outside a handler, for example
-    /// after forwarding buffered data. Waits for the session to apply the grant.
-    /// Socket backpressure or rekeying can delay completion. Relays should keep
-    /// draining the channel while a grant is pending, for example by polling one
-    /// grant future alongside reads. Once submitted, canceling the future can
-    /// leave the credit applied. Retrying it could grant the same bytes twice.
-    /// Inside a handler use [`Session::adjust_receive_window`] directly.
+    /// Increase a channel's manual receive window from outside a handler.
+    /// Awaiting this method inside a [`Handler`] callback deadlocks because the session
+    /// loop must return from the callback before it can apply the adjustment.
+    /// Use [`Session::adjust_receive_window`] inside the callback.
+    ///
+    /// Batch adjustments when possible, for example after half the receive window
+    /// has drained. Each call allocates a oneshot and takes a session loop
+    /// iteration and flush. Socket backpressure or rekeying can delay completion,
+    /// so keep draining the channel while the call is pending. Once submitted,
+    /// canceling and retrying the call can grant the same bytes twice.
     pub async fn adjust_receive_window(&self, id: ChannelId, bytes: u32) -> Result<(), Error> {
         let (reply, result) = oneshot::channel();
         // Credit must be able to pass queued writes blocked on the peer's window.
@@ -940,8 +946,8 @@ impl Session {
         0
     }
 
-    /// Allow the peer to send an additional `bytes` of ordinary or extended
-    /// data on a channel accepted with [`ChannelOpenHandle::accept_with_manual_window`].
+    /// Increase the receive window by `bytes` on a channel accepted with
+    /// [`ChannelOpenHandle::accept_with_manual_window`].
     /// After peer EOF, or for a zero increment, the grant succeeds without sending
     /// a packet. Returns [`Error::WrongChannel`] for a closed channel, or an I/O
     /// error of kind [`ErrorKind::InvalidInput`] for automatic mode or overflow.
@@ -953,8 +959,10 @@ impl Session {
             .filter(|channel| channel.confirmed && !channel.pending_close)
             .ok_or(Error::WrongChannel)?;
         match channel.receive_window_mode {
-            ReceiveWindowMode::Manual => channel.adjust_receive_window(&mut enc.write, bytes),
-            ReceiveWindowMode::ManualEof => Ok(()),
+            ReceiveWindowMode::Manual { peer_eof: false } => {
+                channel.send_window_adjust(&mut enc.write, bytes)
+            }
+            ReceiveWindowMode::Manual { peer_eof: true } => Ok(()),
             ReceiveWindowMode::Automatic => Err(std::io::Error::new(
                 ErrorKind::InvalidInput,
                 "channel uses automatic receive window adjustment",
