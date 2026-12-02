@@ -495,6 +495,15 @@ impl Display for ChannelId {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+enum ReceiveWindowMode {
+    #[default]
+    Automatic,
+    Manual,
+    ManualEof,
+}
+
 /// The parameters of a channel.
 #[derive(Debug)]
 pub(crate) struct ChannelParams {
@@ -502,6 +511,8 @@ pub(crate) struct ChannelParams {
     sender_channel: ChannelId,
     recipient_window_size: u32,
     sender_window_size: u32,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    receive_window_mode: ReceiveWindowMode,
     recipient_maximum_packet_size: u32,
     sender_maximum_packet_size: u32,
     /// Has the other side confirmed the channel?

@@ -778,12 +778,18 @@ mod tests {
 
     #[derive(Default)]
     struct ChannelCallbackProbe {
+        data_called: bool,
         exec_called: bool,
         window_adjusted_called: bool,
     }
 
     impl Handler for ChannelCallbackProbe {
         type Error = Error;
+
+        async fn data(&mut self, _: ChannelId, _: &[u8], _: &mut Session) -> Result<(), Error> {
+            self.data_called = true;
+            Ok(())
+        }
 
         async fn exec_request(
             &mut self,
@@ -804,6 +810,69 @@ mod tests {
             self.window_adjusted_called = true;
             Ok(())
         }
+    }
+
+    #[test]
+    fn manual_grants_check_channel_and_preserve_credit_on_error() {
+        let mut session = test_authenticated_session();
+        let id = insert_unconfirmed_server_open(&mut session);
+        assert!(matches!(
+            session.adjust_receive_window(id, 1),
+            Err(Error::WrongChannel)
+        ));
+
+        let enc = session.common.encrypted.as_mut().unwrap();
+        let channel = enc.channels.get_mut(&id).unwrap();
+        channel.confirmed = true;
+        channel.recipient_channel = 77;
+        channel.sender_window_size = u32::MAX - 1;
+        assert!(matches!(session.adjust_receive_window(id, 1),
+            Err(Error::IO(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
+
+        let enc = session.common.encrypted.as_mut().unwrap();
+        enc.channels.get_mut(&id).unwrap().receive_window_mode = ReceiveWindowMode::Manual;
+        session.adjust_receive_window(id, 0).unwrap();
+        assert!(matches!(session.adjust_receive_window(id, 2),
+            Err(Error::IO(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
+        assert_eq!(session.sender_window_size(id), (u32::MAX - 1) as usize);
+        assert!(session.common.encrypted.as_ref().unwrap().write.is_empty());
+
+        session.adjust_receive_window(id, 1).unwrap();
+        assert_eq!(session.sender_window_size(id), u32::MAX as usize);
+        let mut expected = 9u32.to_be_bytes().to_vec();
+        expected.push(msg::CHANNEL_WINDOW_ADJUST);
+        expected.extend_from_slice(&77u32.to_be_bytes());
+        expected.extend_from_slice(&1u32.to_be_bytes());
+        assert_eq!(session.common.encrypted.as_ref().unwrap().write, expected);
+    }
+
+    #[tokio::test]
+    async fn over_window_data_disconnects_before_delivery() {
+        let mut session = test_authenticated_session();
+        let id = insert_unconfirmed_server_open(&mut session);
+        let enc = session.common.encrypted.as_mut().unwrap();
+        let channel = enc.channels.get_mut(&id).unwrap();
+        channel.confirmed = true;
+        channel.receive_window_mode = ReceiveWindowMode::Manual;
+        channel.sender_window_size = 1;
+        let (sender, mut events) = tokio::sync::mpsc::channel(1);
+        session
+            .channels
+            .insert(id, crate::channels::ChannelRef::new(sender));
+
+        let mut packet = vec![msg::CHANNEL_DATA];
+        id.encode(&mut packet).unwrap();
+        encode_string(&mut packet, b"ab");
+        let mut handler = ChannelCallbackProbe::default();
+        session.process_packet(&mut handler, &packet).await.unwrap();
+        assert!(session.common.disconnected);
+        assert!(!handler.data_called);
+        assert!(events.try_recv().is_err());
+        let enc = session.common.encrypted.as_ref().unwrap();
+        assert_eq!(
+            enc.write.get(4..9),
+            Some(&[msg::DISCONNECT, 0, 0, 0, Disconnect::ProtocolError as u8][..])
+        );
     }
 
     fn test_authenticated_session() -> Session {
@@ -898,10 +967,12 @@ mod tests {
             compression: Cow::Owned(vec![compression::NONE]),
         };
         let config = Arc::new(config);
+        let (grant_sender, grant_receiver) = tokio::sync::mpsc::channel(config.event_buffer_size);
         let (priority_sender, priority_receiver) = tokio::sync::mpsc::unbounded_channel();
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         let handle = Handle {
             priority_sender,
+            grant_sender,
             sender,
             channel_buffer_size: config.channel_buffer_size,
         };
@@ -925,6 +996,7 @@ mod tests {
                 remote_sshid: Vec::new(),
             },
             priority_receiver,
+            grant_receiver,
             receiver,
             sender: handle,
             pending_reads: Vec::new(),
@@ -1541,8 +1613,17 @@ impl Session {
             msg::CHANNEL_EOF => {
                 let channel_num = map_err!(ChannelId::decode(r))?;
                 map_err!(ensure_end(r))?;
-                if !self.common.is_established_channel(channel_num) {
+                let Some(channel) = self
+                    .common
+                    .encrypted
+                    .as_mut()
+                    .and_then(|enc| enc.channels.get_mut(&channel_num))
+                    .filter(|channel| channel.confirmed)
+                else {
                     return Ok(());
+                };
+                if channel.receive_window_mode == ReceiveWindowMode::Manual {
+                    channel.receive_window_mode = ReceiveWindowMode::ManualEof;
                 }
                 if let Some(chan) = self.channels.get(&channel_num) {
                     chan.send(ChannelMsg::Eof).await.unwrap_or(())
@@ -1552,9 +1633,14 @@ impl Session {
             }
             msg::CHANNEL_EXTENDED_DATA | msg::CHANNEL_DATA => {
                 let channel_num = map_err!(ChannelId::decode(r))?;
-                if !self.common.is_established_channel(channel_num) {
+                let enc = self.common.encrypted.as_mut().ok_or(Error::Inconsistent)?;
+                let Some(channel) = enc
+                    .channels
+                    .get_mut(&channel_num)
+                    .filter(|channel| channel.confirmed)
+                else {
                     return Ok(());
-                }
+                };
 
                 let ext = if msg == msg::CHANNEL_DATA {
                     None
@@ -1564,16 +1650,28 @@ impl Session {
                 trace!("handler.data {ext:?} {channel_num:?}");
                 let data = map_err!(Bytes::decode(r))?;
                 map_err!(ensure_end(r))?;
-                let target = self.target_window_size;
 
                 #[allow(clippy::collapsible_if)]
-                if let Some(ref mut enc) = self.common.encrypted {
-                    if enc.adjust_window_size(channel_num, &data, target)? {
+                if channel.receive_window_mode == ReceiveWindowMode::Automatic {
+                    if channel.auto_adjust_receive_window(
+                        &mut enc.write,
+                        data.len(),
+                        self.target_window_size,
+                    )? {
                         let window = handler.adjust_window(channel_num, self.target_window_size);
                         if window > 0 {
                             self.target_window_size = window
                         }
                     }
+                } else if channel.receive_window_mode == ReceiveWindowMode::ManualEof
+                    || !channel.consume_receive_window(data.len())
+                {
+                    self.disconnect(
+                        Disconnect::ProtocolError,
+                        "channel data exceeds receive credit or follows EOF",
+                        "",
+                    )?;
+                    return Ok(());
                 }
                 self.flush()?;
                 if let Some(ext) = ext {
@@ -2127,6 +2225,7 @@ impl Session {
 
             recipient_window_size: msg.recipient_window_size,
             sender_window_size: self.common.config.window_size,
+            receive_window_mode: Default::default(),
             recipient_maximum_packet_size: msg.recipient_maximum_packet_size,
             sender_maximum_packet_size: self.common.config.maximum_packet_size,
             confirmed: true,
